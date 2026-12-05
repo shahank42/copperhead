@@ -59,6 +59,7 @@ import { CodexProvider } from './providers/codex.js';
 import { ClaudeCodeProvider } from './providers/claude-code.js';
 import { CursorProvider } from './providers/cursor.js';
 import { renderUndispatched } from './providers/tool-protocol.js';
+import { HookRunner, verificationStatus } from './hooks.js';
 
 /** What the user sees at the moment they decide whether to keep going. */
 export interface BudgetExhaustedStats {
@@ -107,6 +108,8 @@ export interface RunOptions {
    * met, else what is missing.
    */
   stageGate?: () => Promise<string | null>;
+  /** Lifecycle hook runner (issue #501); defaults to one built from config.hooks. */
+  hooks?: HookRunner;
 }
 
 export interface RunResult {
@@ -311,14 +314,28 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
       // schematic configured but absent (pre-scaffold): keep the gate
     }
   }
+  const runId = path.basename(transcript.dir);
+  const hooks = opts.hooks ?? new HookRunner(config.hooks, { repoRoot });
+  const baseHookCtx = () => ({
+    ...(opts.meta?.command ? { command: opts.meta.command } : {}),
+    model: opts.model,
+    runId,
+  });
+  const confirm = opts.confirm
+    ? async (question: string): Promise<boolean> => {
+        hooks.fire('waitingForInput', { ...baseHookCtx(), reason: 'confirm', prompt: question });
+        return opts.confirm!(question);
+      }
+    : async () => true;
+
   const ctx: RunContext = {
     repoRoot,
     config,
     transcript,
     ledger: new ObligationsLedger(gateLegibility),
-    runId: path.basename(transcript.dir),
+    runId,
     interactive: opts.interactive ?? false,
-    confirm: opts.confirm ?? (async () => true),
+    confirm,
     editsUnlocked: false,
     changeId: null,
     proposalValidated: false,
@@ -431,6 +448,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
     { role: 'user', content: opts.stagePrompt ? `${opts.stagePrompt}\n\nRequest: ${opts.request}` : opts.request },
   ];
   await transcript.event('run-start', meta);
+  hooks.fire('turnStart', { ...baseHookCtx(), request: opts.request });
 
   let tokensIn = 0;
   let tokensOut = 0;
@@ -470,6 +488,17 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
       fmtDuration(s.durationMs),
       `${fmtTokens(s.tokensIn)} in / ${fmtTokens(s.tokensOut)} out`,
     ].join(' · ');
+
+  const fireTurnEnd = (outcome: RunResult['outcome'], exitPath: ExitPath): void => {
+    hooks.fire('turnEnd', {
+      ...baseHookCtx(),
+      request: opts.request,
+      outcome,
+      exitPath,
+      erc: verificationStatus(ctx.lastErc),
+      drc: verificationStatus(ctx.lastDrc),
+    });
+  };
 
   const fail = async (reason: string, exitPath: ExitPath): Promise<RunResult> => {
     await transcript.event('run-failed', { reason, exitPath });
@@ -521,6 +550,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
     log(`transcript: ${transcript.jsonlPath}`);
     log(`summary: ${summaryPath}`);
     r.finish(outcomeLine(runStats));
+    fireTurnEnd('failure', exitPath);
     return {
       outcome: 'failure',
       exitPath,
@@ -547,6 +577,11 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
       };
       let extra = 0;
       if (opts.onBudgetExhausted) {
+        hooks.fire('waitingForInput', {
+          ...baseHookCtx(),
+          reason: 'budget-exhausted',
+          prompt: `Turn budget (${exhaustStats.maxTurns}) exhausted after ${exhaustStats.turnsUsed} turns`,
+        });
         try {
           extra = Math.floor(await opts.onBudgetExhausted(exhaustStats));
         } catch {
@@ -837,6 +872,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
         log(`transcript: ${transcript.jsonlPath}`);
         log(`summary: ${summaryPath}`);
         r.finish(outcomeLine(runStats));
+        fireTurnEnd('refused', 'refused');
         return {
           outcome: 'refused',
           exitPath: 'refused',
@@ -885,6 +921,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
           stats: runStats,
         });
         r.finish(outcomeLine(runStats, 'dry run: changes reverted'));
+        fireTurnEnd('success', 'done');
         return {
           outcome: 'success',
           exitPath: 'done',
@@ -966,6 +1003,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
       });
       log(`committed ${commit.slice(0, 10)} (${files.length} file(s))`);
       r.finish(outcomeLine(runStats, `committed ${commit.slice(0, 10)}`));
+      fireTurnEnd('success', 'done');
       return {
         outcome: 'success',
         exitPath: 'done',

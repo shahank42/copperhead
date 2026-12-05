@@ -37,6 +37,7 @@ sidebar:
 | `baseURL` | unset | Base URL of an OpenAI-compatible endpoint. Read **only** by the `compat` model route. |
 | `apiKeyEnv` | `OPENAI_API_KEY` | Name of the environment variable holding that endpoint's key. The name, never the key itself. |
 | `compatApi` | `chat` | Which OpenAI API a `compat:<id>` endpoint speaks: `chat` (Chat Completions) or `responses`. Some reasoning models, such as Azure OpenAI's gpt-6-astra, take function tools only on `responses`. |
+| `hooks` | unset | One-way lifecycle notification commands (`turnStart`, `turnEnd`, `waitingForInput`, `sessionEnd`, optional `timeoutMs`). |
 
 There is also a `generatedHashes` key, maintained by copperhead. It records content hashes of the generated docs so `init` can tell an untouched file from a hand-edited one. Do not edit it by hand.
 
@@ -54,6 +55,35 @@ Budgets are hard constraints, not hints. A change that would exceed one is refus
 ```
 
 The names are yours. copperhead passes them through verbatim and expects the units to be in the key, as in `sleep_current_uA`.
+
+### Lifecycle hooks
+
+Configure shell commands that run on agent lifecycle events so terminal multiplexers, desktop notifiers, or CI wrappers can track whether a run is working, waiting for input, or finished:
+
+```json
+{
+  "hooks": {
+    "turnStart": "my-notify working",
+    "turnEnd": "my-notify done",
+    "waitingForInput": "my-notify blocked",
+    "sessionEnd": "my-notify idle",
+    "timeoutMs": 5000
+  }
+}
+```
+
+| Event | When it fires |
+| --- | --- |
+| `turnStart` | The agent begins working on a request (`do`, REPL, `sync`, `create`). |
+| `turnEnd` | The run finishes, after ERC/DRC verification and commit or rollback decisions. |
+| `waitingForInput` | The agent pauses on a confirmation (such as `--interactive` proposal approval or a turn-budget continuation prompt). |
+| `sessionEnd` | The interactive REPL or a `copperhead do` run exits. |
+
+Hooks are one-way and non-blocking: they cannot veto or delay a step, each command is killed after `timeoutMs` (default `5000`), and spawn errors, non-zero exit codes, and timeouts are ignored.
+
+Each hook receives context both as environment variables (`COPPERHEAD_HOOK_EVENT`, `COPPERHEAD_REPO`, `COPPERHEAD_COMMAND`, `COPPERHEAD_MODEL`, `COPPERHEAD_RUN_ID`, plus `COPPERHEAD_OUTCOME`, `COPPERHEAD_EXIT_PATH`, `COPPERHEAD_ERC`, `COPPERHEAD_DRC` on `turnEnd` and `COPPERHEAD_WAIT_REASON` on `waitingForInput`) and as a single JSON line on stdin. Payload strings are redacted with the same rules as transcripts, and credential environment variables (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, and values matching redacted secret patterns) are stripped from the child environment.
+
+To share hooks across all repositories without committing them to each board repo, place a `hooks` block in your user-level config at `$XDG_CONFIG_HOME/copperhead/config.json` (default `~/.config/copperhead/config.json`, or override with `COPPERHEAD_USER_CONFIG`). Per-repository `.copperhead/config.json` overrides user-level hooks per event; setting an event to `""` or `null` disables an inherited hook for that repo.
 
 <a id="copperheadconstraintsjson"></a>
 
@@ -74,6 +104,7 @@ The names are yours. copperhead passes them through verbatim and expects the uni
 | `COPPERHEAD_BASE_URL` | Optional. Overrides `baseURL`. Only the `compat` route reads it, so it never redirects a `gpt-5` run. |
 | `COPPERHEAD_API_KEY_ENV` | Optional. Overrides `apiKeyEnv`, e.g. `GROQ_API_KEY`. |
 | `COPPERHEAD_COMPAT_API` | Optional. Overrides `compatApi`: `chat` or `responses`. |
+| `COPPERHEAD_USER_CONFIG` | Optional. Path to the user-level `config.json` (defaults to `$XDG_CONFIG_HOME/copperhead/config.json` or `~/.config/copperhead/config.json`). |
 | `NO_COLOR` | Optional. Disables ANSI colors in `doctor` output; colors are also skipped automatically when stdout is not a terminal. |
 
 A `.env` file in the working directory is read at startup, before any command resolves a model or a provider. A real environment variable always wins over the file. Copy `.env.example` to get started.
