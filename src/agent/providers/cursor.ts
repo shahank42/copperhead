@@ -84,6 +84,11 @@ export class CursorProvider implements Provider {
     const workspace = await this.ensureWorkspace();
 
     const aborter = new AbortController();
+    const onAbort = (): void => aborter.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) aborter.abort(opts.signal.reason);
+      else opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
     this.inFlight.add(aborter);
     let inputTokens = 0;
     let outputTokens = 0;
@@ -107,6 +112,7 @@ export class CursorProvider implements Provider {
       if (isAuthError(err)) throw new Error(authHint((err as Error).message));
       throw enhanceCliError(err);
     } finally {
+      opts.signal?.removeEventListener('abort', onAbort);
       this.inFlight.delete(aborter);
     }
 

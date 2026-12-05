@@ -82,6 +82,7 @@ export function styleOutcome(line: string): string {
   const head = line.split(' · ')[0] ?? line;
   const rest = line.slice(head.length);
   if (head === 'done') return ok(head) + dim(rest);
+  if (head === 'interrupted') return warn(head) + dim(rest);
   if (/refus|fail|error|exhaust|stall/i.test(head)) return err(head) + dim(rest);
   return copper(head) + dim(rest);
 }

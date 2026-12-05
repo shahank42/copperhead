@@ -40,7 +40,11 @@ export async function dispatchToolResult(
     // same withRetry/isRateLimit pair the provider path uses. Typed envelope
     // failures (validation/refusal/unavailable) return, so they never retry;
     // local tool errors are not 429s, so they surface on the first throw.
-    return await withRetry(() => entry.handler(ctx, args), { isRetryable: isRateLimit, baseMs: 250 });
+    return await withRetry(() => entry.handler(ctx, args), {
+      isRetryable: isRateLimit,
+      baseMs: 250,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
   } catch (err) {
     return failResult('exception', `error: ${(err as Error).message}`);
   }
@@ -79,6 +83,7 @@ export async function runSkillSubRun(opts: {
 
   try {
     for (let turn = 0; turn < (skill.maxTurns ?? 8); turn++) {
+      if (ctx.signal?.aborted) break;
       if (await skill.isComplete(ctx, args)) break;
       const tools = registry.list(ctx).filter((e) => e.kind === 'tool' && only.has(e.name)).map((e) => e.schema);
       let res: Turn;
@@ -89,15 +94,24 @@ export async function runSkillSubRun(opts: {
           // deadline, and turnMaxMs caps a turn that keeps streaming.
           res = await withRetry(
             () =>
-              withWatchdog((activity) => provider.chat(messages, tools, { onStream: () => activity() }), {
-                idleMs: ctx.config.turnTimeoutMs,
-                maxMs: ctx.config.turnMaxMs,
-                onTimeout: () => provider.close?.(),
-              }),
-            { isRetryable: isRateLimit, baseMs: 250 },
+              withWatchdog(
+                (activity) =>
+                  provider.chat(messages, tools, {
+                    onStream: () => activity(),
+                    ...(ctx.signal ? { signal: ctx.signal } : {}),
+                  }),
+                {
+                  idleMs: ctx.config.turnTimeoutMs,
+                  maxMs: ctx.config.turnMaxMs,
+                  onTimeout: () => provider.close?.(),
+                  ...(ctx.signal ? { signal: ctx.signal, onAbort: () => provider.close?.() } : {}),
+                },
+              ),
+            { isRetryable: isRateLimit, baseMs: 250, ...(ctx.signal ? { signal: ctx.signal } : {}) },
           );
           break;
         } catch (err) {
+          if (ctx.signal?.aborted) throw err;
           // Only a hung turn retries: one stopped at the hard cap is too large,
           // and resending it would only run into the cap again.
           if (err instanceof TurnTimeoutError && err.kind === 'idle' && timeoutRetries++ < MAX_TURN_TIMEOUTS) {
@@ -124,6 +138,7 @@ export async function runSkillSubRun(opts: {
         continue;
       }
       for (const call of res.toolCalls) {
+        if (ctx.signal?.aborted) break;
         const envelope = await dispatchToolResult(ctx, call.name, call.args, { only });
         results.push({ name: call.name, result: envelope });
         const flat = flatten(envelope);
@@ -136,6 +151,7 @@ export async function runSkillSubRun(opts: {
         });
         messages.push({ role: 'tool', toolCallId: call.id, content: flat });
       }
+      if (ctx.signal?.aborted) break;
       if (res.notice) messages.push({ role: 'user', content: res.notice });
       // #306, as in the main loop: calls written next to the ones that ran but never
       // dispatched (a tool outside the skill's set, a call a brace short) are named

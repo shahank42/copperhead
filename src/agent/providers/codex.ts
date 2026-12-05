@@ -73,9 +73,14 @@ export class CodexProvider implements Provider {
     this.client = options.client;
   }
 
-  async chat(messages: Msg[], tools: ToolSchema[], _opts: ChatOpts = {}): Promise<Turn> {
+  async chat(messages: Msg[], tools: ToolSchema[], opts: ChatOpts = {}): Promise<Turn> {
     const generation = this.generation;
     const aborter = new AbortController();
+    const onAbort = (): void => aborter.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) aborter.abort(opts.signal.reason);
+      else opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
     this.inFlight.add(aborter);
     try {
       const workingDirectory = await this.ensureWorkingDirectory();
@@ -123,6 +128,7 @@ export class CodexProvider implements Provider {
         },
       };
     } finally {
+      opts.signal?.removeEventListener('abort', onAbort);
       this.inFlight.delete(aborter);
     }
   }

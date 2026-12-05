@@ -8,6 +8,7 @@ import { fmtDuration, fmtTokens } from './render.js';
 export type ExitPath =
   | 'done'
   | 'refused'
+  | 'interrupted'
   | 'turn-budget-exhausted'
   | 'repair-cycles-exhausted'
   | 'commit-failed'

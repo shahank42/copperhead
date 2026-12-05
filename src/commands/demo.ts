@@ -31,6 +31,7 @@ export interface DemoOptions {
   log?: (line: string) => void;
   renderer: ProgressRenderer;
   onBudgetExhausted?: (stats: BudgetExhaustedStats) => Promise<number>;
+  signal?: AbortSignal;
 }
 
 /** Resolve the packaged USB-C brief; throws a clear error if the install is incomplete. */
@@ -176,6 +177,7 @@ export async function runDemo(opts: DemoOptions): Promise<{ ok: boolean; demoDir
     model: opts.model,
     interactive: opts.interactive ?? false,
     ...(opts.onBudgetExhausted ? { onBudgetExhausted: opts.onBudgetExhausted } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
     log,
     renderer: opts.renderer,
     meta: {
