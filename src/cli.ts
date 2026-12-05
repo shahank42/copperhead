@@ -21,6 +21,7 @@ import {
 } from './commands/export.js';
 import { DEFAULT_BOARDS, DEFAULT_SPARES } from './kicad/bom-export.js';
 import { runAgentLoop, type BudgetExhaustedStats } from './agent/loop.js';
+import { HookRunner } from './agent/hooks.js';
 import { makeRenderer } from './agent/render.js';
 import { kicadCliVersion } from './kicad/cli.js';
 import { loadEnvFile } from './util/env.js';
@@ -108,6 +109,7 @@ program
         }
         const continuePrompt = budgetContinuePrompt();
         const seed = requestParts.length ? requestParts.join(' ') : undefined;
+        const hooks = new HookRunner(config.hooks, { repoRoot: repo });
         const res = await runRepl({
           repoRoot: repo,
           model,
@@ -121,6 +123,7 @@ program
           confirm: confirmTty,
           ...(continuePrompt ? { onBudgetExhausted: continuePrompt } : {}),
           renderer,
+          hooks,
         });
         process.exit(res.ok ? 0 : 1);
       } catch (err) {
@@ -361,19 +364,27 @@ program
         const config = await loadConfig(repo);
         const { model, source } = resolveModel(opts.model, config);
         const continuePrompt = budgetContinuePrompt();
-        const res = await runAgentLoop({
-          repoRoot: repo,
-          request,
-          model,
-          ...(opts.maxTurns ? { maxTurns: parseMaxTurns(opts.maxTurns) } : {}),
-          allowDirty: opts.allowDirty ?? false,
-          dryRun: opts.dryRun ?? false,
-          interactive: opts.interactive ?? false,
-          confirm: confirmTty,
-          ...(continuePrompt ? { onBudgetExhausted: continuePrompt } : {}),
-          renderer: rendererOf(),
-          meta: { command: 'do', modelSource: source, version, kicadCliVersion: kicadVer },
-        });
+        const hooks = new HookRunner(config.hooks, { repoRoot: repo });
+        let res: Awaited<ReturnType<typeof runAgentLoop>>;
+        try {
+          res = await runAgentLoop({
+            repoRoot: repo,
+            request,
+            model,
+            ...(opts.maxTurns ? { maxTurns: parseMaxTurns(opts.maxTurns) } : {}),
+            allowDirty: opts.allowDirty ?? false,
+            dryRun: opts.dryRun ?? false,
+            interactive: opts.interactive ?? false,
+            confirm: confirmTty,
+            ...(continuePrompt ? { onBudgetExhausted: continuePrompt } : {}),
+            renderer: rendererOf(),
+            hooks,
+            meta: { command: 'do', modelSource: source, version, kicadCliVersion: kicadVer },
+          });
+        } finally {
+          hooks.fire('sessionEnd', { command: 'do', model });
+          await hooks.flush();
+        }
         if (program.opts().json) console.log(JSON.stringify(res, null, 2));
         process.exit(res.outcome === 'failure' ? 1 : 0);
       } catch (err) {

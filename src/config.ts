@@ -1,6 +1,18 @@
 import { readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+
+export type HookEvent = 'turnStart' | 'turnEnd' | 'waitingForInput' | 'sessionEnd';
+export const DEFAULT_HOOK_TIMEOUT_MS = 5000;
+
+export interface HooksConfig {
+  turnStart?: string;
+  turnEnd?: string;
+  waitingForInput?: string;
+  sessionEnd?: string;
+  timeoutMs?: number;
+}
 
 /**
  * Optional `legibility` block: checker thresholds and per-family severity
@@ -88,6 +100,8 @@ export interface CopperheadConfig {
    * init-only / hand-maintained repos.
    */
   origin?: 'create' | 'init';
+  /** One-way lifecycle notification commands (user-level merged with repo-level). */
+  hooks?: HooksConfig;
 }
 
 export const CONFIG_DIR = '.copperhead';
@@ -121,10 +135,45 @@ export function configPath(repoRoot: string): string {
   return path.join(repoRoot, CONFIG_DIR, 'config.json');
 }
 
-export async function loadConfig(repoRoot: string): Promise<CopperheadConfig> {
+const HOOK_EVENTS: readonly HookEvent[] = ['turnStart', 'turnEnd', 'waitingForInput', 'sessionEnd'];
+
+export function userConfigPath(env = process.env): string {
+  if (env.COPPERHEAD_USER_CONFIG?.trim()) return env.COPPERHEAD_USER_CONFIG.trim();
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  return path.join(env.XDG_CONFIG_HOME?.trim() || path.join(home, '.config'), 'copperhead', 'config.json');
+}
+
+function mergeHooks(userRaw: unknown, repoRaw: unknown): HooksConfig | undefined {
+  const userObj = userRaw && typeof userRaw === 'object' && !Array.isArray(userRaw) ? (userRaw as Record<string, unknown>) : null;
+  const repoObj = repoRaw && typeof repoRaw === 'object' && !Array.isArray(repoRaw) ? (repoRaw as Record<string, unknown>) : null;
+  if (!userObj && !repoObj) return undefined;
+  const merged: HooksConfig = {};
+  for (const ev of HOOK_EVENTS) {
+    const rawVal = repoObj && Object.hasOwn(repoObj, ev) ? repoObj[ev] : userObj?.[ev];
+    if (typeof rawVal === 'string' && rawVal.trim()) merged[ev] = rawVal.trim();
+  }
+  const timeout = repoObj?.timeoutMs ?? userObj?.timeoutMs;
+  if (typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0) merged.timeoutMs = timeout;
+  return HOOK_EVENTS.some((ev) => merged[ev] !== undefined) ? merged : undefined;
+}
+
+async function readUserHooks(env = process.env): Promise<unknown> {
+  const p = userConfigPath(env);
+  if (!existsSync(p)) return undefined;
+  try {
+    const parsed = JSON.parse(await readFile(p, 'utf8')) as Record<string, unknown> | null;
+    return parsed && typeof parsed === 'object' ? parsed.hooks : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function loadConfig(repoRoot: string, env = process.env): Promise<CopperheadConfig> {
+  const userHooks = await readUserHooks(env);
   const p = configPath(repoRoot);
   if (!existsSync(p)) {
-    return { schematic: null, board: null, ...DEFAULTS };
+    const hooks = mergeHooks(userHooks, undefined);
+    return { schematic: null, board: null, ...DEFAULTS, ...(hooks ? { hooks } : {}) };
   }
   const raw = JSON.parse(await readFile(p, 'utf8')) as Partial<CopperheadConfig>;
   // A zero/negative/non-integer stage budget would exhaust the stage on turn 0;
@@ -132,6 +181,7 @@ export async function loadConfig(repoRoot: string): Promise<CopperheadConfig> {
   const stageMaxTurns = Object.fromEntries(
     Object.entries(raw.stageMaxTurns ?? {}).filter(([, v]) => Number.isInteger(v) && v > 0),
   );
+  const hooks = mergeHooks(userHooks, raw.hooks);
   return {
     schematic: raw.schematic ?? null,
     board: raw.board ?? null,
@@ -163,6 +213,7 @@ export async function loadConfig(repoRoot: string): Promise<CopperheadConfig> {
     ...(raw.generatedHashes ? { generatedHashes: raw.generatedHashes } : {}),
     ...(raw.origin === 'create' || raw.origin === 'init' ? { origin: raw.origin } : {}),
     ...(raw.legibility && typeof raw.legibility === 'object' ? { legibility: raw.legibility } : {}),
+    ...(hooks ? { hooks } : {}),
   };
 }
 

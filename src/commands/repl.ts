@@ -11,6 +11,7 @@ import { bold, copper, dim, err, ok, warn } from '../agent/theme.js';
 import { fiducialMark } from '../agent/logo.js';
 import { animateMarkAt, staggerWrite } from '../agent/animate.js';
 import { runAgentLoop, type BudgetExhaustedStats, type RunResult } from '../agent/loop.js';
+import { HookRunner } from '../agent/hooks.js';
 import type { ModelSource } from '../config.js';
 import { loadConfig } from '../config.js';
 import { branchName, headCommit, isDirty, isGitRepo, uncommittedCount } from '../util/git.js';
@@ -72,6 +73,8 @@ export interface ReplOptions {
   ) => Promise<Pick<RunResult, 'outcome'>>;
   /** Injected /check (tests). */
   runCheckCmd?: (log?: (line: string) => void) => Promise<void>;
+  /** Lifecycle hook runner (issue #501); defaults to one built from config.hooks. */
+  hooks?: HookRunner;
 }
 
 const QUIT = new Set(['/quit', '/exit', '/q']);
@@ -283,7 +286,7 @@ async function statusText(opts: ReplOptions): Promise<string> {
   return lines.join('\n');
 }
 
-function defaultRunner(opts: ReplOptions, log: (l: string) => void) {
+function defaultRunner(opts: ReplOptions, log: (l: string) => void, hooks: HookRunner) {
   return (request: string) =>
     runAgentLoop({
       repoRoot: opts.repoRoot,
@@ -295,6 +298,7 @@ function defaultRunner(opts: ReplOptions, log: (l: string) => void) {
       confirm: opts.confirm,
       ...(opts.onBudgetExhausted ? { onBudgetExhausted: opts.onBudgetExhausted } : {}),
       renderer: opts.renderer,
+      hooks,
       log,
       meta: {
         command: 'repl',
@@ -347,8 +351,19 @@ export async function runRepl(opts: ReplOptions): Promise<{ ok: boolean; turns: 
   const output = opts.output ?? process.stdout;
   const seed = opts.seed?.trim() || undefined;
   const tty = isTtyStream(input, output);
+  const hooks =
+    opts.hooks ??
+    new HookRunner((await loadConfig(opts.repoRoot).catch(() => null))?.hooks, {
+      repoRoot: opts.repoRoot,
+    });
+  let sessionEnded = false;
+  const fireSessionEnd = (): void => {
+    if (sessionEnded) return;
+    sessionEnded = true;
+    hooks.fire('sessionEnd', { command: 'repl', model: opts.model });
+  };
 
-  const runOne = opts.runRequest ?? defaultRunner(opts, log);
+  const runOne = opts.runRequest ?? defaultRunner(opts, log, hooks);
   const checkCmd =
     opts.runCheckCmd ??
     (async () => {
@@ -371,6 +386,9 @@ export async function runRepl(opts: ReplOptions): Promise<{ ok: boolean; turns: 
     } catch (e) {
       log(err((e as Error).message));
       return { ok: false, turns: 0 };
+    } finally {
+      fireSessionEnd();
+      await hooks.flush();
     }
   }
 
@@ -388,6 +406,7 @@ export async function runRepl(opts: ReplOptions): Promise<{ ok: boolean; turns: 
   // Ctrl+C during an agent turn terminates the process (PR semantics); make
   // sure the terminal is never left stranded in the alternate buffer.
   const onSigint = (): void => {
+    fireSessionEnd();
     restoreScreen();
     process.exit(130);
   };
@@ -692,6 +711,8 @@ export async function runRepl(opts: ReplOptions): Promise<{ ok: boolean; turns: 
 
   // Printed after the screen restore, so it lands in the normal buffer where
   // the user's shell resumes.
+  fireSessionEnd();
+  await hooks.flush();
   log(dim('  copperhead session ended'));
   if (logFilePath) log(dim(`  session log: ${shortPath(logFilePath)}`));
   // Cast: TS narrows the closure-assigned handle to its initializer here.
