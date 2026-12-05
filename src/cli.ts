@@ -25,6 +25,7 @@ import { makeRenderer } from './agent/render.js';
 import { kicadCliVersion } from './kicad/cli.js';
 import { loadEnvFile } from './util/env.js';
 import { budgetExtraTurns, budgetPromptText, parseMaxTurns, repoOf, reviewProviderFactory } from './util/cli-args.js';
+import { installRunCancellation } from './util/signals.js';
 
 // Read .env from the working directory before any command resolves a model or a
 // provider. Loaded here rather than per-command so `check` behaves identically,
@@ -40,21 +41,42 @@ const { version } = createRequire(import.meta.url)('../package.json') as { versi
 
 const program = new Command();
 
-async function confirmTty(question: string): Promise<boolean> {
+async function confirmTty(question: string, signal?: AbortSignal): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
-  const answer = await rl.question(`${question} [y/N] `);
-  rl.close();
-  return /^y(es)?$/i.test(answer.trim());
+  try {
+    const answer = signal
+      ? await rl.question(`${question} [y/N] `, { signal })
+      : await rl.question(`${question} [y/N] `);
+    return /^y(es)?$/i.test(answer.trim());
+  } finally {
+    rl.close();
+  }
 }
 
 /**
  * Attended runs get a decision point instead of a rollback when the turn
  * budget runs out (issue #15). Non-TTY (CI, pipes) keeps fail-and-restore.
  */
-function budgetContinuePrompt(): ((stats: BudgetExhaustedStats) => Promise<number>) | undefined {
+function budgetContinuePrompt(signal?: AbortSignal): ((stats: BudgetExhaustedStats) => Promise<number>) | undefined {
   if (!process.stdin.isTTY || !process.stdout.isTTY) return undefined;
   return async (stats) =>
-    (await confirmTty(budgetPromptText(stats))) ? budgetExtraTurns(stats) : 0;
+    (await confirmTty(budgetPromptText(stats), signal)) ? budgetExtraTurns(stats) : 0;
+}
+
+function wireRunCancellation(renderer: ReturnType<typeof rendererOf>, json: boolean) {
+  return installRunCancellation({
+    onInterrupt: (sig) => {
+      const msg = `interrupted (${sig}) — rolling back to pre-run snapshot; press Ctrl+C again to force quit`;
+      if (json) console.error(msg);
+      else {
+        renderer.log(msg);
+        renderer.status('rolling back');
+      }
+    },
+    onForceQuit: () => {
+      process.stderr.write('force quitting (working tree may contain unverified edits)\n');
+    },
+  });
 }
 
 program
@@ -356,11 +378,14 @@ program
       opts: { model?: string; maxTurns?: string; allowDirty?: boolean; dryRun?: boolean; interactive?: boolean },
     ) => {
       const repo = repoOf(program.opts());
+      const json = Boolean(program.opts().json);
+      const renderer = rendererOf();
+      const cancel = wireRunCancellation(renderer, json);
       try {
         const kicadVer = await kicadCliVersion();
         const config = await loadConfig(repo);
         const { model, source } = resolveModel(opts.model, config);
-        const continuePrompt = budgetContinuePrompt();
+        const continuePrompt = budgetContinuePrompt(cancel.signal);
         const res = await runAgentLoop({
           repoRoot: repo,
           request,
@@ -369,16 +394,19 @@ program
           allowDirty: opts.allowDirty ?? false,
           dryRun: opts.dryRun ?? false,
           interactive: opts.interactive ?? false,
-          confirm: confirmTty,
+          confirm: (q) => confirmTty(q, cancel.signal),
           ...(continuePrompt ? { onBudgetExhausted: continuePrompt } : {}),
-          renderer: rendererOf(),
+          renderer,
+          signal: cancel.signal,
           meta: { command: 'do', modelSource: source, version, kicadCliVersion: kicadVer },
         });
-        if (program.opts().json) console.log(JSON.stringify(res, null, 2));
-        process.exit(res.outcome === 'failure' ? 1 : 0);
+        if (json) console.log(JSON.stringify(res, null, 2));
+        process.exit(cancel.exitCode || (res.outcome === 'failure' ? 1 : 0));
       } catch (err) {
         console.error((err as Error).message);
-        process.exit(1);
+        process.exit(cancel.exitCode || 1);
+      } finally {
+        cancel.dispose();
       }
     },
   );
@@ -462,11 +490,18 @@ program
       }
       const config = await loadConfig(repo);
       const { model, source } = resolveModel(opts.model, config);
-      const res = await syncResolve(repo, report, model, json ? () => {} : (s) => console.log(s), {
-        renderer: rendererOf(),
-        meta: { command: 'sync', modelSource: source, version, kicadCliVersion: kicadVer },
-      });
-      process.exit(res.ok ? 0 : 1);
+      const renderer = rendererOf();
+      const cancel = wireRunCancellation(renderer, json);
+      try {
+        const res = await syncResolve(repo, report, model, json ? () => {} : (s) => console.log(s), {
+          renderer,
+          signal: cancel.signal,
+          meta: { command: 'sync', modelSource: source, version, kicadCliVersion: kicadVer },
+        });
+        process.exit(cancel.exitCode || (res.ok ? 0 : 1));
+      } finally {
+        cancel.dispose();
+      }
     } catch (err) {
       console.error((err as Error).message);
       process.exit(1);
@@ -613,13 +648,16 @@ program
       console.log(demoTourText());
       process.exit(0);
     }
+    const json = Boolean(program.opts().json);
+    const renderer = rendererOf();
+    const cancel = wireRunCancellation(renderer, json);
     try {
       const kicadVer = await kicadCliVersion();
       // Resolve model from the caller's cwd config / env / flag; the demo repo
       // is scaffolded next and typically has no model of its own yet.
       const config = await loadConfig(repoOf(program.opts()));
       const { model, source } = resolveModel(opts.model, config);
-      const continuePrompt = budgetContinuePrompt();
+      const continuePrompt = budgetContinuePrompt(cancel.signal);
       const res = await runDemo({
         model,
         modelSource: source,
@@ -628,13 +666,16 @@ program
         interactive: opts.interactive ?? false,
         ...(opts.dir ? { demoDir: opts.dir } : {}),
         ...(continuePrompt ? { onBudgetExhausted: continuePrompt } : {}),
+        signal: cancel.signal,
         log: (s) => console.log(s),
-        renderer: rendererOf(),
+        renderer,
       });
-      process.exit(res.ok ? 0 : 1);
+      process.exit(cancel.exitCode || (res.ok ? 0 : 1));
     } catch (err) {
       console.error((err as Error).message);
-      process.exit(1);
+      process.exit(cancel.exitCode || 1);
+    } finally {
+      cancel.dispose();
     }
   });
 
@@ -648,25 +689,31 @@ program
   .option('--interactive', 're-enable the human gates (spec approval, pre-export)')
   .action(async (opts: { brief: string; model?: string; interactive?: boolean }) => {
     const repo = repoOf(program.opts());
+    const json = Boolean(program.opts().json);
+    const renderer = rendererOf();
+    const cancel = wireRunCancellation(renderer, json);
     try {
       const kicadVer = await kicadCliVersion();
       const config = await loadConfig(repo);
       const { model, source } = resolveModel(opts.model, config);
-      const continuePrompt = budgetContinuePrompt();
+      const continuePrompt = budgetContinuePrompt(cancel.signal);
       const res = await runCreate({
         repoRoot: repo,
         briefPath: opts.brief,
         model,
         interactive: opts.interactive ?? false,
         ...(continuePrompt ? { onBudgetExhausted: continuePrompt } : {}),
+        signal: cancel.signal,
         log: (s) => console.log(s),
-        renderer: rendererOf(),
+        renderer,
         meta: { command: 'create', modelSource: source, version, kicadCliVersion: kicadVer },
       });
-      process.exit(res.ok ? 0 : 1);
+      process.exit(cancel.exitCode || (res.ok ? 0 : 1));
     } catch (err) {
       console.error((err as Error).message);
-      process.exit(1);
+      process.exit(cancel.exitCode || 1);
+    } finally {
+      cancel.dispose();
     }
   });
 

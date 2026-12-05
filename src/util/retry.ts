@@ -7,6 +7,8 @@ export interface RetryOpts {
   sleep?: (ms: number) => Promise<void>;
   /** Longest wait a 429's retry-after is honoured to (default MAX_RETRY_AFTER_MS). */
   maxRetryAfterMs?: number;
+  /** Aborting this signal cancels retries and interrupts any in-flight backoff sleep. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -87,17 +89,39 @@ export function sessionLimit(err: unknown): SessionLimit | null {
  * `maxRetryAfterMs` (AC-3.25): a per-deployment token limit names the moment
  * its window reopens, and retrying before then only spends an attempt.
  */
+function abortError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('aborted');
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return new Promise((r) => setTimeout(r, ms));
+  if (signal.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(abortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOpts = {}): Promise<T> {
   const retries = opts.retries ?? 3;
   const baseMs = opts.baseMs ?? 1000;
   const isRetryable = opts.isRetryable ?? isRateLimit;
-  const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const sleep = opts.sleep ?? ((ms) => abortableSleep(ms, opts.signal));
   let lastErr: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
+    if (opts.signal?.aborted) throw abortError(opts.signal);
     try {
       return await fn();
     } catch (err) {
       lastErr = err;
+      if (opts.signal?.aborted) throw err;
       if (!isRetryable(err) || attempt === retries) throw err;
       const backoff = baseMs * 2 ** attempt;
       const asked = retryAfterMs(err);

@@ -56,12 +56,23 @@ export async function withTimeout<T>(
  */
 export async function withWatchdog<T>(
   fn: (activity: () => void) => Promise<T>,
-  opts: { idleMs: number; maxMs?: number; onTimeout?: () => void | Promise<void> },
+  opts: {
+    idleMs: number;
+    maxMs?: number;
+    onTimeout?: () => void | Promise<void>;
+    signal?: AbortSignal;
+    onAbort?: () => void | Promise<void>;
+  },
 ): Promise<T> {
   const idleOn = Number.isFinite(opts.idleMs) && opts.idleMs > 0;
   const maxMs = opts.maxMs ?? 0;
   const maxOn = Number.isFinite(maxMs) && maxMs > 0;
-  if (!idleOn && !maxOn) return fn(() => {});
+  const signal = opts.signal;
+  if (!idleOn && !maxOn && !signal) return fn(() => {});
+  if (signal?.aborted) {
+    void Promise.resolve(opts.onAbort?.()).catch(() => {});
+    throw signal.reason instanceof Error ? signal.reason : new Error('aborted');
+  }
   const capMs = idleOn ? Math.max(maxMs, opts.idleMs) : maxMs;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let maxTimer: ReturnType<typeof setTimeout> | undefined;
@@ -72,28 +83,33 @@ export async function withWatchdog<T>(
   // had not (see the cap timer below).
   let progressed = false;
   let capPassed = false;
-  let trip!: (err: TurnTimeoutError) => void;
-  const timeout = new Promise<never>((_, reject) => {
-    trip = (err) => {
+  let trip!: (err: Error, teardown?: () => void | Promise<void>) => void;
+  const abortRace = new Promise<never>((_, reject) => {
+    trip = (err, teardown) => {
       if (settled) return;
       settled = true;
       clearTimeout(idleTimer);
       clearTimeout(maxTimer);
-      // Reject before tearing down: onTimeout (provider.close()) may reject the
-      // in-flight call synchronously, and the race must settle on the timeout,
-      // not on that teardown error, or the caller never sees TurnTimeoutError.
+      // Reject before tearing down: teardown (provider.close()) may reject the
+      // in-flight call synchronously, and the race must settle on the timeout
+      // or abort, not on that teardown error.
       reject(err);
-      void Promise.resolve(opts.onTimeout?.()).catch(() => {});
+      void Promise.resolve(teardown?.()).catch(() => {});
     };
   });
+  const onSignalAbort = (): void => {
+    const err = signal?.reason instanceof Error ? signal.reason : new Error('aborted');
+    trip(err, opts.onAbort);
+  };
+  signal?.addEventListener('abort', onSignalAbort, { once: true });
   const armIdle = (): void => {
     clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => trip(new TurnTimeoutError(opts.idleMs, 'idle')), opts.idleMs);
+    idleTimer = setTimeout(() => trip(new TurnTimeoutError(opts.idleMs, 'idle'), opts.onTimeout), opts.idleMs);
   };
   const activity = (): void => {
     if (settled) return;
     progressed = true;
-    if (capPassed) return trip(new TurnTimeoutError(capMs, 'max'));
+    if (capPassed) return trip(new TurnTimeoutError(capMs, 'max'), opts.onTimeout);
     if (idleOn) armIdle();
   };
   if (idleOn) armIdle();
@@ -102,16 +118,17 @@ export async function withWatchdog<T>(
       // The cap bounds a turn that is producing output. A call that has reported
       // nothing yet stays under the idle deadline alone; if it starts reporting
       // progress later, the cap applies at that moment.
-      if (progressed) trip(new TurnTimeoutError(capMs, 'max'));
+      if (progressed) trip(new TurnTimeoutError(capMs, 'max'), opts.onTimeout);
       else capPassed = true;
     }, capMs);
   }
   try {
-    return await Promise.race([fn(activity), timeout]);
+    return await Promise.race([fn(activity), abortRace]);
   } finally {
     settled = true;
     clearTimeout(idleTimer);
     clearTimeout(maxTimer);
+    signal?.removeEventListener('abort', onSignalAbort);
   }
 }
 

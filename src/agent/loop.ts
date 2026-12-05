@@ -107,6 +107,12 @@ export interface RunOptions {
    * met, else what is missing.
    */
   stageGate?: () => Promise<string | null>;
+  /**
+   * Cancellation signal for this run (Ctrl+C / SIGTERM). Aborting it stops any
+   * in-flight provider call or verification check, preserves touched work in a
+   * stash entry, and restores the pre-run git snapshot.
+   */
+  signal?: AbortSignal;
 }
 
 export interface RunResult {
@@ -269,9 +275,16 @@ export function repairBudgetExhausted(used: number, max: number): boolean {
 
 export async function runAgentLoop(opts: RunOptions): Promise<RunResult> {
   const providers = new Set<Provider>();
+  const onAbort = (): void => {
+    for (const provider of providers) {
+      void Promise.resolve(provider.close?.()).catch(() => {});
+    }
+  };
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
   try {
     return await runWithProviders(opts, providers);
   } finally {
+    opts.signal?.removeEventListener('abort', onAbort);
     for (const provider of providers) {
       try {
         await provider.close?.();
@@ -332,6 +345,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
     repairCycles: 0,
     finishRequest: null,
     ...(opts.stageGate ? { stageGate: opts.stageGate } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
   };
   if (config.board) {
     try {
@@ -487,6 +501,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
       restoreError = (err as Error).message;
       await transcript.event('restore-failed', { error: restoreError });
     }
+    const interrupted = exitPath === 'interrupted';
     const runStats = stats(exitPath);
     await transcript.event('run-end', runStats);
     const summaryPath = await transcript.writeSummary({
@@ -501,13 +516,13 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
       decisions: ctx.decisions,
       tokensIn,
       tokensOut,
-      outcome: 'failure',
+      outcome: interrupted ? 'aborted' : 'failure',
       openObligations: ctx.ledger.isClear ? null : ctx.ledger.describe(),
       detail: restoreError ? `${reason}\n\nROLLBACK FAILED: ${restoreError} — the working tree may be in a partial state; inspect it with git status/git diff before rerunning` : reason,
       env: meta,
       stats: runStats,
     });
-    log(`run failed: ${reason}`);
+    log(interrupted ? `run interrupted: ${reason}` : `run failed: ${reason}`);
     if (restoreError) {
       log(`WARNING: rollback failed (${restoreError}); the working tree may be in a partial state`);
     } else {
@@ -515,7 +530,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
     }
     if (preserved) {
       log(
-        `failed work preserved: git stash entry "copperhead failed run ${ctx.runId}" (${preserved.slice(0, 10)}); recover with \`git stash apply\`, discard with \`git stash drop\``,
+        `${interrupted ? 'interrupted' : 'failed'} work preserved: git stash entry "copperhead failed run ${ctx.runId}" (${preserved.slice(0, 10)}); recover with \`git stash apply\`, discard with \`git stash drop\``,
       );
     }
     log(`transcript: ${transcript.jsonlPath}`);
@@ -534,6 +549,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
   };
 
   for (let turn = 0; ; turn++) {
+    if (opts.signal?.aborted) return fail('interrupted by user', 'interrupted');
     if (turn >= budget) {
       // Budget exhausted. In an attended run this is a user decision made with
       // the cost visible, not an unconditional rollback (issue #15).
@@ -556,6 +572,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
           extra = 0;
         }
       }
+      if (opts.signal?.aborted) return fail('interrupted by user', 'interrupted');
       if (!Number.isFinite(extra) || extra <= 0) break;
       budget += extra;
       await transcript.event('budget-extended', { extraTurns: extra, budget, ...exhaustStats });
@@ -607,14 +624,24 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
                   streamedChars = chars;
                   activity();
                 },
+                ...(opts.signal ? { signal: opts.signal } : {}),
               }),
-            { idleMs: config.turnTimeoutMs, maxMs: config.turnMaxMs, onTimeout: () => provider.close?.() },
+            {
+              idleMs: config.turnTimeoutMs,
+              maxMs: config.turnMaxMs,
+              onTimeout: () => provider.close?.(),
+              ...(opts.signal ? { signal: opts.signal, onAbort: () => provider.close?.() } : {}),
+            },
           ),
         // A 429's retry-after is honoured here, between watched attempts, so
         // the wait never counts against turnTimeoutMs (AC-3.25).
-        { onRetry: (attempt, _err, waitMs) => log(`rate limited; retry ${attempt} in ${fmtDuration(waitMs)}`) },
+        {
+          onRetry: (attempt, _err, waitMs) => log(`rate limited; retry ${attempt} in ${fmtDuration(waitMs)}`),
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        },
       );
     } catch (err) {
+      if (opts.signal?.aborted) return fail('interrupted by user', 'interrupted');
       if (err instanceof TurnTimeoutError && err.kind === 'max') {
         // Still producing output at the hard cap: the turn is too large, not
         // hung. Resending the identical request would stream just as long and
@@ -724,6 +751,7 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
     nudges = 0;
 
     for (const call of res.toolCalls) {
+      if (opts.signal?.aborted) return fail('interrupted by user', 'interrupted');
       // An accepted finish ends the run on the checks it just passed: a call
       // after it in the same reply would change the board or sheet those checks
       // saw, and nothing re-checks before the commit, so it is answered, not run.
@@ -754,11 +782,15 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
           continue;
         }
       }
+      // Await the in-flight tool call before checking the abort signal so a
+      // file write can never race with restore(); kicad-cli checks and nested
+      // skills honour ctx.signal and terminate promptly on their own.
       const envelope = await dispatchToolResult(ctx, call.name, call.args, { provider });
       const result = flatten(envelope);
       await transcript.event('tool', { name: call.name, args: call.args, result, envelope });
       r.toolResult(call.name, envelope.summary, envelope.ok, envelope.viewHint);
       messages.push({ role: 'tool', toolCallId: call.id, content: result });
+      if (opts.signal?.aborted) return fail('interrupted by user', 'interrupted');
     }
     // After the real results, so the model reads them first and then learns which
     // of its own "results" to disregard (a tool-less turn got this as its nudge).
@@ -789,6 +821,8 @@ async function runWithProviders(opts: RunOptions, providers: Set<Provider>): Pro
           'Only 5 turns remain. Converge now: finish the minimal correct edit set, run run_erc (and run_drc if the board changed), run check_drift, then call finish. Batch independent tool calls in a single response (e.g. all resolve_affected calls at once) instead of one per turn.',
       });
     }
+
+    if (opts.signal?.aborted) return fail('interrupted by user', 'interrupted');
 
     if (ctx.finishRequest) {
       const { outcome, summary, blockers = [], unverifiedBlockers = [] } = ctx.finishRequest;

@@ -172,8 +172,13 @@ export class ClaudeCodeProvider implements Provider {
     let cacheWriteTokens: number | undefined;
     // Visible text streamed so far, for the heartbeat's count (see stream_event).
     let streamedChars = 0;
-    // One aborter per turn: close() aborts it to kill a hung subprocess.
+    // One aborter per turn: close() or opts.signal aborts it to kill the subprocess.
     const aborter = new AbortController();
+    const onAbort = (): void => aborter.abort(opts.signal?.reason);
+    if (opts.signal) {
+      if (opts.signal.aborted) aborter.abort(opts.signal.reason);
+      else opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
     this.inFlight.add(aborter);
     try {
       for await (const msg of query({
@@ -265,6 +270,7 @@ export class ClaudeCodeProvider implements Provider {
       if (isAuthError(err)) throw new Error(authHint((err as Error).message));
       throw err;
     } finally {
+      opts.signal?.removeEventListener('abort', onAbort);
       this.inFlight.delete(aborter);
     }
 

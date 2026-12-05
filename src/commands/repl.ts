@@ -15,6 +15,7 @@ import type { ModelSource } from '../config.js';
 import { loadConfig } from '../config.js';
 import { branchName, headCommit, isDirty, isGitRepo, uncommittedCount } from '../util/git.js';
 import { shortPath } from '../util/paths.js';
+import { installRunCancellation } from '../util/signals.js';
 import { redactSecrets } from '../util/redact.js';
 import { pickModel, type SelectItem } from '../util/select.js';
 import { KeyReader, PASTE_OFF, PASTE_ON, promptWithSlashHints } from '../util/live-prompt.js';
@@ -69,7 +70,8 @@ export interface ReplOptions {
     request: string,
     log?: (line: string) => void,
     renderer?: ProgressRenderer,
-  ) => Promise<Pick<RunResult, 'outcome'>>;
+    signal?: AbortSignal,
+  ) => Promise<Pick<RunResult, 'outcome'> & Partial<Pick<RunResult, 'exitPath'>>>;
   /** Injected /check (tests). */
   runCheckCmd?: (log?: (line: string) => void) => Promise<void>;
 }
@@ -284,7 +286,12 @@ async function statusText(opts: ReplOptions): Promise<string> {
 }
 
 function defaultRunner(opts: ReplOptions, log: (l: string) => void) {
-  return (request: string) =>
+  return (
+    request: string,
+    _log?: (line: string) => void,
+    renderer?: ProgressRenderer,
+    signal?: AbortSignal,
+  ) =>
     runAgentLoop({
       repoRoot: opts.repoRoot,
       request,
@@ -294,8 +301,9 @@ function defaultRunner(opts: ReplOptions, log: (l: string) => void) {
       interactive: opts.interactive ?? false,
       confirm: opts.confirm,
       ...(opts.onBudgetExhausted ? { onBudgetExhausted: opts.onBudgetExhausted } : {}),
-      renderer: opts.renderer,
+      renderer: renderer ?? opts.renderer,
       log,
+      ...(signal ? { signal } : {}),
       meta: {
         command: 'repl',
         modelSource: opts.modelSource,
@@ -365,12 +373,24 @@ export async function runRepl(opts: ReplOptions): Promise<{ ok: boolean; turns: 
       );
       return { ok: false, turns: 0 };
     }
+    const cancel = installRunCancellation({
+      onInterrupt: (sig) => {
+        log(warn(`interrupted (${sig}) — rolling back to pre-run snapshot (press ctrl+c again to force quit)`));
+      },
+      onForceQuit: () => {
+        process.stderr.write('force quitting (working tree may contain unverified edits)\n');
+      },
+    });
     try {
-      const res = await runOne(seed, log, opts.renderer);
+      const res = await runOne(seed, log, opts.renderer, cancel.signal);
+      if (cancel.exitCode) process.exit(cancel.exitCode);
       return { ok: res.outcome !== 'failure', turns: 1 };
     } catch (e) {
       log(err((e as Error).message));
+      if (cancel.exitCode) process.exit(cancel.exitCode);
       return { ok: false, turns: 0 };
+    } finally {
+      cancel.dispose();
     }
   }
 
@@ -385,13 +405,46 @@ export async function runRepl(opts: ReplOptions): Promise<{ ok: boolean; turns: 
     // terminals and would leave the user's shell fenced to a partial window.
     (output as NodeJS.WritableStream).write(`${PASTE_OFF}\x1b[r\x1b[?1049l\x1b[?25h`);
   };
-  // Ctrl+C during an agent turn terminates the process (PR semantics); make
-  // sure the terminal is never left stranded in the alternate buffer.
+  // Ctrl+C during an agent turn cancels the run so it preserves touched work,
+  // rolls back to the pre-run snapshot, and returns to the REPL prompt. A
+  // second Ctrl+C while rollback is in flight force-quits immediately.
+  let activeRun: { cancel: AbortController; interrupted: boolean } | null = null;
+  let terminateCode = 0;
   const onSigint = (): void => {
+    if (activeRun) {
+      if (activeRun.interrupted) {
+        restoreScreen();
+        process.stderr.write('force quitting (working tree may contain unverified edits)\n');
+        process.exit(130);
+      }
+      activeRun.interrupted = true;
+      log(warn('interrupted — rolling back to pre-run snapshot (press ctrl+c again to force quit)'));
+      opts.renderer.status('rolling back');
+      activeRun.cancel.abort(new Error('interrupted by SIGINT'));
+      return;
+    }
     restoreScreen();
     process.exit(130);
   };
+  const onSigterm = (): void => {
+    if (activeRun) {
+      if (terminateCode || activeRun.interrupted) {
+        restoreScreen();
+        process.stderr.write('force quitting (working tree may contain unverified edits)\n');
+        process.exit(143);
+      }
+      terminateCode = 143;
+      activeRun.interrupted = true;
+      log(warn('terminated (SIGTERM) — rolling back to pre-run snapshot'));
+      opts.renderer.status('rolling back');
+      activeRun.cancel.abort(new Error('interrupted by SIGTERM'));
+      return;
+    }
+    restoreScreen();
+    process.exit(143);
+  };
   process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
   process.once('exit', restoreScreen);
 
   // Load the full screen first (banner now, dock right after); the mark
@@ -402,15 +455,21 @@ export async function runRepl(opts: ReplOptions): Promise<{ ok: boolean; turns: 
 
   let turns = 0;
   const handleRequest = async (request: string): Promise<void> => {
+    const cancel = new AbortController();
+    activeRun = { cancel, interrupted: false };
     try {
-      const res = await runOne(request, log, opts.renderer);
+      const res = await runOne(request, log, opts.renderer, cancel.signal);
       turns++;
-      if (res.outcome === 'failure') {
+      if (res.exitPath === 'interrupted') {
+        log(dim('(run interrupted — session continues)'));
+      } else if (res.outcome === 'failure') {
         log(dim('(session continues — fix the issue or try another request)'));
       }
     } catch (e) {
       log(err((e as Error).message));
       log(dim('(session continues)'));
+    } finally {
+      activeRun = null;
     }
   };
 
@@ -646,46 +705,50 @@ export async function runRepl(opts: ReplOptions): Promise<{ ok: boolean; turns: 
   let markAnimated = false;
 
   try {
-    for (;;) {
-      const pending = ask();
-      if (!markAnimated) {
-        markAnimated = true;
-        void animateMarkAt(output as NodeJS.WriteStream, 2, { slow: firstRun }).then(() =>
-          dock.repaint(),
-        );
-      }
-      const raw = await pending;
-      if (raw === null) break;
-      const line = raw.trim();
-      if (!line) continue;
+    if (!terminateCode) {
+      for (;;) {
+        const pending = ask();
+        if (!markAnimated) {
+          markAnimated = true;
+          void animateMarkAt(output as NodeJS.WriteStream, 2, { slow: firstRun }).then(() =>
+            dock.repaint(),
+          );
+        }
+        const raw = await pending;
+        if (raw === null) break;
+        const line = raw.trim();
+        if (!line) continue;
 
-      const slash = parseSlash(line);
-      if (slash) {
-        // Live prompt already resolves bare `/` to a concrete command via Enter.
-        if (slash.cmd === '/') continue;
-        // Echo again above command output so history stays readable after
-        // long tours (/demo) push the prompt line out of the first viewport.
-        log(dim(`  → ${slash.cmd}${slash.args ? ` ${slash.args}` : ''}`));
-        const result = await runSlash(slash.cmd, slash.args);
-        if (result === 'quit') break;
-        continue;
-      }
+        const slash = parseSlash(line);
+        if (slash) {
+          // Live prompt already resolves bare `/` to a concrete command via Enter.
+          if (slash.cmd === '/') continue;
+          // Echo again above command output so history stays readable after
+          // long tours (/demo) push the prompt line out of the first viewport.
+          log(dim(`  → ${slash.cmd}${slash.args ? ` ${slash.args}` : ''}`));
+          const result = await runSlash(slash.cmd, slash.args);
+          if (result === 'quit') break;
+          continue;
+        }
 
-      // Pause raw-mode so Ctrl+C is a real SIGINT during the agent turn.
-      log('');
-      keys.pause();
-      try {
-        await handleRequest(line);
-      } finally {
-        keys.resume();
+        // Pause raw-mode so Ctrl+C is a real SIGINT during the agent turn.
+        log('');
+        keys.pause();
+        try {
+          await handleRequest(line);
+        } finally {
+          keys.resume();
+        }
+        if (terminateCode) break;
+        await refreshGit();
+        log('');
       }
-      await refreshGit();
-      log('');
     }
   } finally {
     keys.close();
     dock.release();
     process.removeListener('SIGINT', onSigint);
+    process.removeListener('SIGTERM', onSigterm);
     process.removeListener('exit', restoreScreen);
     restoreScreen();
   }
@@ -697,5 +760,6 @@ export async function runRepl(opts: ReplOptions): Promise<{ ok: boolean; turns: 
   // Cast: TS narrows the closure-assigned handle to its initializer here.
   (logFile as { end(): void } | null)?.end();
 
+  if (terminateCode) process.exit(terminateCode);
   return { ok: true, turns };
 }

@@ -452,7 +452,7 @@ export const HANDLERS: HandlerDef[] = [
       if (!ctx.config.schematic)
         return 'no schematic configured; ERC does not apply yet — skip it until a schematic exists and is set in .copperhead/config.json';
       const schPath = path.join(ctx.repoRoot, ctx.config.schematic);
-      const report = await runErc(schPath);
+      const report = await runErc(schPath, ctx.signal ? { signal: ctx.signal } : undefined);
       countRepairCycle(ctx, 'erc', report);
       ctx.lastErc = report;
       if (report.ok) ctx.ledger.clear('erc');
@@ -789,7 +789,7 @@ export const HANDLERS: HandlerDef[] = [
       // since the run's own run_drc refills before it counts
       const deferred = edited && ctx.readOnly === true;
       const refill = writable ? await refillEditedBoard(ctx, boardPath) : null;
-      const report = await unroutedGuard(ctx, boardPath, await runDrc(boardPath), { storedFills: refill?.failed ?? deferred });
+      const report = await unroutedGuard(ctx, boardPath, await runDrc(boardPath, ctx.signal ? { signal: ctx.signal } : undefined), { storedFills: refill?.failed ?? deferred });
       if (deferred) {
         ctx.reportDrc = report;
       } else {

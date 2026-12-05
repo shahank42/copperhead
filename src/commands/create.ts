@@ -397,6 +397,8 @@ export interface CreateOptions {
   renderer?: ProgressRenderer;
   /** Command-level metadata; stage and brief identity are filled in per stage. */
   meta?: Omit<RunMetaInput, 'stage' | 'brief'>;
+  /** Cancellation signal forwarded to each stage's agent loop. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -1091,6 +1093,11 @@ export async function runCreate(opts: CreateOptions): Promise<CreateResult> {
   const stageCosts: StageCost[] = [];
 
   for (const [i, stage] of STAGES.entries()) {
+    if (opts.signal?.aborted) {
+      printCostTable(opts, stageCosts);
+      await writeRunReport(opts, stageCosts);
+      return { ok: false, completed };
+    }
     // The schematic stage is the first to touch KiCad files, but the agent
     // cannot create them (write_file refuses KiCad files; edit_file needs an
     // existing file). Scaffold a minimal empty project and wire config just
@@ -1310,6 +1317,7 @@ export async function runCreate(opts: CreateOptions): Promise<CreateResult> {
             : {}),
           ...(budget !== undefined ? { maxTurns: budget } : {}),
           ...(opts.onBudgetExhausted ? { onBudgetExhausted: opts.onBudgetExhausted } : {}),
+          ...(opts.signal ? { signal: opts.signal } : {}),
           log: opts.log,
           ...(opts.renderer ? { renderer: opts.renderer } : {}),
           meta: {
@@ -1345,6 +1353,11 @@ export async function runCreate(opts: CreateOptions): Promise<CreateResult> {
               : null;
         if (!failure) {
           stageDone = true;
+          break;
+        }
+        if (res.exitPath === 'interrupted' || opts.signal?.aborted) {
+          opts.log(stageLine(stage.name, 'interrupted; stopping pipeline without retrying.', 'warn'));
+          await appendSummaryNote(res.transcriptDir, ['cause: interrupted', 'action: stopped']);
           break;
         }
 

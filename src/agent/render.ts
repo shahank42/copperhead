@@ -100,15 +100,14 @@ export class InteractiveRenderer implements ProgressRenderer {
    */
   private idle = true;
   private readonly cleanup = (): void => this.teardown();
-  private readonly onSigint = (): void => {
-    this.teardown();
-    process.exit(130);
-  };
 
   constructor(out: TtyLike = process.stdout) {
     this.out = out;
+    // Restore the cursor when the process exits (including graceful SIGINT
+    // rollback or a second-Ctrl+C force quit). Never install a SIGINT handler
+    // here: signal ownership belongs to the CLI command or REPL so runs can
+    // roll back before exiting.
     process.on('exit', this.cleanup);
-    process.on('SIGINT', this.onSigint);
   }
 
   private statusText(): string {
@@ -215,11 +214,10 @@ export class InteractiveRenderer implements ProgressRenderer {
     this.idle = true;
   }
 
-  /** Process is going away (exit/SIGINT): suspend and drop the listeners. */
+  /** Process is going away (exit): suspend and drop the listener. */
   private teardown(): void {
     this.suspend();
     process.removeListener('exit', this.cleanup);
-    process.removeListener('SIGINT', this.onSigint);
   }
 }
 

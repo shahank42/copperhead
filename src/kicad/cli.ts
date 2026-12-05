@@ -218,13 +218,14 @@ function fallbackAfterMissing(): string {
   throw new KicadCliMissingError();
 }
 
-async function runKicad(args: string[], opts?: { reject?: boolean }): Promise<Awaited<ReturnType<typeof execa>>> {
+async function runKicad(args: string[], opts?: { reject?: boolean; signal?: AbortSignal }): Promise<Awaited<ReturnType<typeof execa>>> {
+  const execOpts = { reject: false as const, ...(opts?.signal ? { cancelSignal: opts.signal } : {}) };
   let bin = resolveKicadCli();
-  let res = await execa(bin, args, { reject: false });
+  let res = await execa(bin, args, execOpts);
   if (res.failed && isNotFoundError(res)) {
     if (bin === 'kicad-cli') {
       bin = fallbackAfterMissing();
-      res = await execa(bin, args, { reject: false });
+      res = await execa(bin, args, execOpts);
     } else {
       throw new KicadCliMissingError();
     }
@@ -295,6 +296,7 @@ async function runCheck(
   extraArgs: string[] = [],
   /** When set, any other exit code throws, even with a report written. */
   exitCodes?: readonly number[],
+  signal?: AbortSignal,
 ): Promise<CheckReport> {
   const dir = await mkdtemp(path.join(tmpdir(), 'copperhead-'));
   const out = path.join(dir, `${kind}.json`);
@@ -306,7 +308,7 @@ async function runCheck(
   try {
     const res = await runKicad(
       [...sub, '--format', 'json', '--exit-code-violations', '--output', out, ...extraArgs, filePath],
-      { reject: false },
+      { reject: false, ...(signal ? { signal } : {}) },
     );
     if (exitCodes && !exitCodes.includes(res.exitCode ?? -1)) {
       const detail = [res.stderr, res.stdout].filter(Boolean).join('\n').trim();
@@ -331,8 +333,8 @@ async function runCheck(
   }
 }
 
-export function runErc(schPath: string): Promise<CheckReport> {
-  return runCheck('erc', schPath);
+export function runErc(schPath: string, opts?: { signal?: AbortSignal }): Promise<CheckReport> {
+  return runCheck('erc', schPath, [], undefined, opts?.signal);
 }
 
 /**
@@ -367,8 +369,8 @@ export async function kicadLoadError(filePath: string): Promise<string | null> {
   }
 }
 
-export function runDrc(pcbPath: string): Promise<CheckReport> {
-  return runCheck('drc', pcbPath);
+export function runDrc(pcbPath: string, opts?: { signal?: AbortSignal }): Promise<CheckReport> {
+  return runCheck('drc', pcbPath, [], undefined, opts?.signal);
 }
 
 let cachedRefill: Promise<boolean> | undefined;

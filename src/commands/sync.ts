@@ -183,7 +183,7 @@ export async function syncResolve(
   report: SyncReport,
   model: string,
   log: (s: string) => void,
-  extras?: { renderer?: ProgressRenderer; meta?: RunMetaInput },
+  extras?: { renderer?: ProgressRenderer; meta?: RunMetaInput; signal?: AbortSignal },
 ): Promise<{ ok: boolean; run: RunResult }> {
   const reportText = formatSyncReport(report);
   const res = await runAgentLoop({
@@ -194,6 +194,7 @@ export async function syncResolve(
     log,
     ...(extras?.renderer ? { renderer: extras.renderer } : {}),
     ...(extras?.meta ? { meta: extras.meta } : {}),
+    ...(extras?.signal ? { signal: extras.signal } : {}),
   });
   // The full RunResult travels with the verdict so a non-CLI caller (the MCP
   // server) can report the transcript path and files touched the way `do` does.
